@@ -10,6 +10,9 @@ use std::collections::VecDeque;
 // ---- Core ternary types ----
 
 /// A ternary value used for priority and state classification.
+/// Most berths one harbor can have.
+pub const MAX_BERTHS: usize = 1 << 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ternary {
     /// Negative: reject, low priority, inactive.
@@ -127,6 +130,7 @@ impl Dock {
     /// Set the berth into maintenance mode. Must be empty first.
     pub fn start_maintenance(&mut self) -> Result<(), &'static str> {
         match self.status {
+            BerthStatus::Empty if self.current_load > 0 => Err("Release the load first"),
             BerthStatus::Empty => {
                 self.status = BerthStatus::Maintenance;
                 Ok(())
@@ -148,6 +152,9 @@ impl Dock {
 
     /// Add load to the dock (resources consumed by the docked agent).
     pub fn add_load(&mut self, amount: u32) -> Result<(), &'static str> {
+        if self.status == BerthStatus::Maintenance {
+            return Err("Berth is under maintenance");
+        }
         match self.current_load.checked_add(amount) {
             Some(total) if total <= self.capacity => {
                 self.current_load = total;
@@ -181,15 +188,45 @@ pub struct Harbor {
 }
 
 impl Harbor {
-    /// Create a new harbor with a given name and number of docks, each with the given capacity.
-    pub fn new(name: &str, dock_count: usize, dock_capacity: u32) -> Self {
+    /// A harbor with `dock_count` berths, at most [`MAX_BERTHS`].
+    pub fn new(name: &str, dock_count: usize, dock_capacity: u32) -> Result<Self, &'static str> {
+        if dock_count > MAX_BERTHS {
+            return Err("Too many berths");
+        }
         let docks = (0..dock_count)
             .map(|i| Dock::new(BerthId(i as u64), dock_capacity))
             .collect();
-        Self {
+        Ok(Self {
             docks,
             name: name.to_string(),
-        }
+        })
+    }
+
+    /// The berth this agent is docked at.
+    pub fn berth_of(&self, agent: AgentId) -> Option<BerthId> {
+        self.docks
+            .iter()
+            .find(|d| d.status == BerthStatus::Occupied(agent))
+            .map(|d| d.id)
+    }
+
+    /// Dock the agent with `load`: at its reserved berth if that has room,
+    /// otherwise at the first empty berth that has room.
+    fn place(&mut self, agent: AgentId, load: u32) -> Option<BerthId> {
+        let reserved = self.docks.iter().position(|d| {
+            d.status == BerthStatus::Reserved(agent) && d.available_capacity() >= load
+        });
+        let index = match reserved {
+            Some(i) => i,
+            None => self
+                .docks
+                .iter()
+                .position(|d| d.is_empty() && d.available_capacity() >= load)?,
+        };
+        let dock = &mut self.docks[index];
+        dock.status = BerthStatus::Occupied(agent);
+        dock.current_load += load;
+        Some(dock.id)
     }
 
     pub fn name(&self) -> &str {
@@ -225,13 +262,13 @@ impl Harbor {
     }
 
     /// Total load across all docks.
-    pub fn total_load(&self) -> u32 {
-        self.docks.iter().map(|d| d.current_load()).sum()
+    pub fn total_load(&self) -> u64 {
+        self.docks.iter().map(|d| u64::from(d.current_load())).sum()
     }
 
     /// Total capacity across all docks.
-    pub fn total_capacity(&self) -> u32 {
-        self.docks.iter().map(|d| d.capacity()).sum()
+    pub fn total_capacity(&self) -> u64 {
+        self.docks.iter().map(|d| u64::from(d.capacity())).sum()
     }
 }
 
@@ -265,17 +302,16 @@ impl Pilot {
         &self.harbor_name
     }
 
-    /// Guide an agent into the first available berth.
+    /// Dock the agent at its reserved berth, or the first empty one. An agent
+    /// that is already docked here is refused.
     pub fn guide_in(&self, harbor: &mut Harbor, agent: AgentId) -> PilotResult {
-        if let Some(dock) = harbor.find_empty() {
-            let berth_id = dock.id();
-            if let Some(dock) = harbor.dock_mut(berth_id) {
-                if dock.dock(agent).is_ok() {
-                    return PilotResult::Docked(berth_id);
-                }
-            }
+        if harbor.berth_of(agent).is_some() {
+            return PilotResult::Refused;
         }
-        PilotResult::Refused
+        match harbor.place(agent, 0) {
+            Some(berth) => PilotResult::Docked(berth),
+            None => PilotResult::Refused,
+        }
     }
 
     /// Guide an agent out of a specific berth.
@@ -335,61 +371,52 @@ impl HarborMaster {
         }
     }
 
-    /// Submit a docking request. Queued if no berth available.
+    /// Dock now if a berth has room, otherwise queue the request.
+    ///
+    /// An agent that is already docked or queued is refused. A load larger
+    /// than every berth stays queued and is never docked here.
     pub fn request_docking(&mut self, harbor: &mut Harbor, req: DockingRequest) -> PilotResult {
-        // Try to dock immediately
-        if let Some(dock) = harbor.find_empty() {
-            let berth_id = dock.id();
-            if let Some(dock) = harbor.dock_mut(berth_id) {
-                if req.requested_load <= dock.available_capacity() && dock.dock(req.agent).is_ok() {
-                    // Safe after the capacity check above.
-                    let _ = dock.add_load(req.requested_load);
-                    return PilotResult::Docked(berth_id);
-                }
+        if harbor.berth_of(req.agent).is_some() || self.queue.iter().any(|q| q.agent == req.agent) {
+            return PilotResult::Refused;
+        }
+        match harbor.place(req.agent, req.requested_load) {
+            Some(berth) => PilotResult::Docked(berth),
+            None => {
+                self.enqueue(req);
+                PilotResult::Queued
             }
         }
-
-        // Queue the request (positive priority first)
-        self.enqueue(req.clone());
-        PilotResult::Queued
     }
 
+    /// Positive requests go ahead of the others, in order of arrival.
     fn enqueue(&mut self, req: DockingRequest) {
-        // Insert positive-priority requests at the front
-        match req.priority {
-            Ternary::Positive => self.queue.push_front(req),
-            _ => self.queue.push_back(req),
-        }
+        let at = match req.priority {
+            Ternary::Positive => self
+                .queue
+                .iter()
+                .position(|q| q.priority != Ternary::Positive)
+                .unwrap_or(self.queue.len()),
+            _ => self.queue.len(),
+        };
+        self.queue.insert(at, req);
     }
 
-    /// Process the queue, assigning berths to waiting agents.
+    /// Dock waiting requests in queue order. A request that does not fit yet
+    /// stays queued. One whose agent is already docked is removed and reported
+    /// as `Refused`.
     pub fn process_queue(&mut self, harbor: &mut Harbor) -> Vec<PilotResult> {
         let mut results = Vec::new();
-        let mut retries = VecDeque::new();
-
+        let mut waiting = VecDeque::new();
         while let Some(req) = self.queue.pop_front() {
-            if let Some(dock) = harbor.find_empty() {
-                let berth_id = dock.id();
-                if let Some(dock) = harbor.dock_mut(berth_id) {
-                    // Honor the same capacity contract as `request_docking`:
-                    // only dock when the requested load actually fits. A
-                    // request that can never fit any berth stays queued
-                    // rather than being silently docked with a dropped load.
-                    if req.requested_load <= dock.available_capacity()
-                        && dock.dock(req.agent).is_ok()
-                    {
-                        // Safe after the capacity check above: the sum is
-                        // bounded by the dock's capacity.
-                        let _ = dock.add_load(req.requested_load);
-                        results.push(PilotResult::Docked(berth_id));
-                        continue;
-                    }
-                }
+            if harbor.berth_of(req.agent).is_some() {
+                results.push(PilotResult::Refused);
+            } else if let Some(berth) = harbor.place(req.agent, req.requested_load) {
+                results.push(PilotResult::Docked(berth));
+            } else {
+                waiting.push_back(req);
             }
-            retries.push_back(req);
         }
-
-        self.queue = retries;
+        self.queue = waiting;
         results
     }
 
@@ -429,6 +456,9 @@ impl Tug {
         if from.current_load() < amount {
             return Err("Source doesn't have enough load");
         }
+        if to.status == BerthStatus::Maintenance {
+            return Err("Destination is under maintenance");
+        }
         if to.available_capacity() < amount {
             return Err("Destination doesn't have enough capacity");
         }
@@ -437,51 +467,38 @@ impl Tug {
         Ok(())
     }
 
-    /// Assist an agent in moving between berths.
-    ///
-    /// The move is atomic with respect to failure: the source berth is only
-    /// vacated once the destination is known to accept the agent, so an agent
-    /// can never be left in a "limbo" state (undocked everywhere) by a failed
-    /// transfer.
+    /// Move an agent and its load to another berth. Nothing changes unless
+    /// the destination is free (or reserved for this agent) and has room.
     pub fn assist_move(
         &self,
         harbor: &mut Harbor,
         from_berth: BerthId,
         to_berth: BerthId,
     ) -> Result<AgentId, &'static str> {
-        // Read the agent from the source without mutating anything yet.
-        let agent = {
-            let from = harbor
-                .dock_mut(from_berth)
-                .ok_or("Source berth not found")?;
-            match from.status() {
-                BerthStatus::Occupied(a) => *a,
-                _ => return Err("Source berth is not occupied"),
-            }
-        };
-
-        // Validate the destination up front so the actual dock below cannot
-        // fail and leave the agent homeless.
-        {
-            let to = harbor
-                .dock_mut(to_berth)
-                .ok_or("Destination berth not found")?;
-            if !to.is_empty() {
-                return Err("Destination berth is not empty");
-            }
-        }
-
-        // All preconditions hold; perform the move.
-        harbor
+        let from = harbor
             .dock_mut(from_berth)
-            .expect("source verified above")
-            .undock()?;
-        harbor
+            .ok_or("Source berth not found")?;
+        let load = from.current_load;
+        let agent = match from.status {
+            BerthStatus::Occupied(a) => a,
+            _ => return Err("Source berth is not occupied"),
+        };
+        let to = harbor
             .dock_mut(to_berth)
-            .expect("destination verified above")
-            .dock(agent)
-            .expect("destination verified empty above");
-
+            .ok_or("Destination berth not found")?;
+        if to.status != BerthStatus::Empty && to.status != BerthStatus::Reserved(agent) {
+            return Err("Destination berth is not empty");
+        }
+        if to.available_capacity() < load {
+            return Err("Destination doesn't have enough capacity");
+        }
+        to.status = BerthStatus::Occupied(agent);
+        to.current_load += load;
+        let from = harbor
+            .dock_mut(from_berth)
+            .ok_or("Source berth not found")?;
+        from.status = BerthStatus::Empty;
+        from.current_load = 0;
         Ok(agent)
     }
 }
@@ -546,7 +563,8 @@ impl Breakwater {
         let mut sheltered = Vec::new();
         let mut evicted = Vec::new();
 
-        for &agent in docked_agents {
+        let mut seen = std::collections::HashSet::new();
+        for &agent in docked_agents.iter().filter(|&&a| seen.insert(a)) {
             if self.protected.contains(&agent) && sheltered.len() < self.capacity {
                 sheltered.push(agent);
             } else {
@@ -689,7 +707,7 @@ mod tests {
 
     #[test]
     fn harbor_new() {
-        let h = Harbor::new("main", 4, 50);
+        let h = Harbor::new("main", 4, 50).unwrap();
         assert_eq!(h.name(), "main");
         assert_eq!(h.total_berths(), 4);
         assert_eq!(h.available_berths(), 4);
@@ -698,7 +716,7 @@ mod tests {
 
     #[test]
     fn harbor_find_empty() {
-        let mut h = Harbor::new("main", 2, 50);
+        let mut h = Harbor::new("main", 2, 50).unwrap();
         assert!(h.find_empty().is_some());
         h.dock_mut(BerthId(0)).unwrap().dock(agent(1)).unwrap();
         assert!(h.find_empty().is_some());
@@ -709,7 +727,7 @@ mod tests {
 
     #[test]
     fn harbor_total_load_and_capacity() {
-        let mut h = Harbor::new("main", 2, 100);
+        let mut h = Harbor::new("main", 2, 100).unwrap();
         h.dock_mut(BerthId(0)).unwrap().dock(agent(1)).unwrap();
         h.dock_mut(BerthId(0)).unwrap().add_load(30).unwrap();
         assert_eq!(h.total_load(), 30);
@@ -720,7 +738,7 @@ mod tests {
 
     #[test]
     fn pilot_guide_in() {
-        let mut h = Harbor::new("main", 2, 50);
+        let mut h = Harbor::new("main", 2, 50).unwrap();
         let p = Pilot::new("main");
         let result = p.guide_in(&mut h, agent(1));
         assert_eq!(result, PilotResult::Docked(BerthId(0)));
@@ -728,7 +746,7 @@ mod tests {
 
     #[test]
     fn pilot_guide_in_full_refused() {
-        let mut h = Harbor::new("main", 1, 50);
+        let mut h = Harbor::new("main", 1, 50).unwrap();
         let p = Pilot::new("main");
         p.guide_in(&mut h, agent(1));
         let result = p.guide_in(&mut h, agent(2));
@@ -737,7 +755,7 @@ mod tests {
 
     #[test]
     fn pilot_guide_out() {
-        let mut h = Harbor::new("main", 2, 50);
+        let mut h = Harbor::new("main", 2, 50).unwrap();
         let p = Pilot::new("main");
         p.guide_in(&mut h, agent(1));
         let a = p.guide_out(&mut h, BerthId(0)).unwrap();
@@ -748,7 +766,7 @@ mod tests {
 
     #[test]
     fn harbor_master_immediate_dock() {
-        let mut harbor = Harbor::new("main", 3, 100);
+        let mut harbor = Harbor::new("main", 3, 100).unwrap();
         let mut hm = HarborMaster::new("main");
         let req = DockingRequest::new(agent(1), Ternary::Positive, 20);
         let result = hm.request_docking(&mut harbor, req);
@@ -758,7 +776,7 @@ mod tests {
 
     #[test]
     fn harbor_master_queues_when_full() {
-        let mut harbor = Harbor::new("main", 1, 100);
+        let mut harbor = Harbor::new("main", 1, 100).unwrap();
         let mut hm = HarborMaster::new("main");
         hm.request_docking(
             &mut harbor,
@@ -774,7 +792,7 @@ mod tests {
 
     #[test]
     fn harbor_master_processes_queue() {
-        let mut harbor = Harbor::new("main", 1, 100);
+        let mut harbor = Harbor::new("main", 1, 100).unwrap();
         let mut hm = HarborMaster::new("main");
         hm.request_docking(
             &mut harbor,
@@ -801,7 +819,7 @@ mod tests {
         // queued SECOND. Under plain FIFO the neutral agent (2) would win the
         // freed berth; under the documented ternary ordering the positive
         // agent (3) must win despite being submitted later.
-        let mut harbor = Harbor::new("main", 1, 100);
+        let mut harbor = Harbor::new("main", 1, 100).unwrap();
         let mut hm = HarborMaster::new("main");
         // Fill the only berth so subsequent requests are queued.
         hm.request_docking(
@@ -865,7 +883,7 @@ mod tests {
     #[test]
     fn tug_assist_move() {
         let t = Tug::new(1);
-        let mut h = Harbor::new("main", 2, 100);
+        let mut h = Harbor::new("main", 2, 100).unwrap();
         h.dock_mut(BerthId(0)).unwrap().dock(agent(1)).unwrap();
 
         let moved = t.assist_move(&mut h, BerthId(0), BerthId(1)).unwrap();
@@ -998,7 +1016,7 @@ mod tests {
         // the source must keep its agent. Previously the agent was undocked
         // from the source and then lost when the destination dock failed.
         let t = Tug::new(1);
-        let mut h = Harbor::new("main", 2, 100);
+        let mut h = Harbor::new("main", 2, 100).unwrap();
         h.dock_mut(berth(0)).unwrap().dock(agent(1)).unwrap();
         // Destination is also occupied.
         h.dock_mut(berth(1)).unwrap().dock(agent(2)).unwrap();
@@ -1020,12 +1038,12 @@ mod tests {
     #[test]
     fn tug_assist_move_missing_berths_error() {
         let t = Tug::new(1);
-        let mut h = Harbor::new("main", 1, 100);
+        let mut h = Harbor::new("main", 1, 100).unwrap();
         h.dock_mut(berth(0)).unwrap().dock(agent(1)).unwrap();
         // Destination does not exist.
         assert!(t.assist_move(&mut h, berth(0), berth(99)).is_err());
         // Source not occupied.
-        let mut h2 = Harbor::new("main", 2, 100);
+        let mut h2 = Harbor::new("main", 2, 100).unwrap();
         assert!(t.assist_move(&mut h2, berth(0), berth(1)).is_err());
     }
 
@@ -1033,7 +1051,7 @@ mod tests {
     fn harbor_master_request_with_oversized_load_is_queued() {
         // A request whose load exceeds every berth's capacity cannot dock
         // immediately and must be queued (not silently docked with 0 load).
-        let mut harbor = Harbor::new("main", 1, 100);
+        let mut harbor = Harbor::new("main", 1, 100).unwrap();
         let mut hm = HarborMaster::new("main");
         let result = hm.request_docking(
             &mut harbor,
@@ -1050,7 +1068,7 @@ mod tests {
         // process_queue must honor the same capacity contract as
         // request_docking: an oversized request stays queued rather than
         // being docked with a silently-dropped load.
-        let mut harbor = Harbor::new("main", 1, 100);
+        let mut harbor = Harbor::new("main", 1, 100).unwrap();
         let mut hm = HarborMaster::new("main");
         hm.request_docking(
             &mut harbor,
@@ -1069,14 +1087,14 @@ mod tests {
 
     #[test]
     fn pilot_guide_out_missing_berth_errors() {
-        let mut h = Harbor::new("main", 1, 100);
+        let mut h = Harbor::new("main", 1, 100).unwrap();
         let p = Pilot::new("main");
         assert!(p.guide_out(&mut h, berth(99)).is_err());
     }
 
     #[test]
     fn harbor_dock_mut_missing_returns_none() {
-        let mut h = Harbor::new("main", 2, 100);
+        let mut h = Harbor::new("main", 2, 100).unwrap();
         assert!(h.dock_mut(berth(99)).is_none());
     }
 
@@ -1095,3 +1113,7 @@ mod tests {
         assert_eq!(report.evicted, vec![agent(2), agent(4)]);
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

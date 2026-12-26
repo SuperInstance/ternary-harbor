@@ -23,7 +23,7 @@ A `Pilot` is a local helper that guides incoming agents into the first available
 
 ### HarborMaster (Queued Scheduling)
 
-The `HarborMaster` owns a queue of `DockingRequest`s. `request_docking` tries to dock immediately; if no berth with sufficient capacity is free, the request is enqueued. `Positive`-priority requests are pushed to the **front** of the queue; `Neutral` and `Negative` requests are pushed to the back. `process_queue` drains the queue, docking as many waiting agents as berths allow.
+The `HarborMaster` owns a queue of `DockingRequest`s. `request_docking` tries to dock immediately; if no berth with sufficient capacity is free, the request is enqueued. An agent already docked or queued is refused. A load larger than every berth stays queued. `Positive`-priority requests are placed **ahead** of all others, in order of arrival,; `Neutral` and `Negative` requests are pushed to the back. `process_queue` drains the queue, docking as many waiting agents as berths allow.
 
 ### Tug (Load Balancing & Transfers)
 
@@ -37,7 +37,7 @@ A `Breakwater` tracks the set of agents registered for protection, up to a fixed
 
 Agent priority affects queue ordering in `HarborMaster`:
 
-- **`Positive` (+1)**: pushed to the front of the queue — served before neutral/negative agents.
+- **`Positive` (+1)**: queued ahead of neutral and negative agents, behind earlier positive ones.
 - **`Neutral` (0)**: pushed to the back — standard FIFO.
 - **`Negative` (-1)**: pushed to the back, treated the same as neutral for ordering.
 
@@ -48,7 +48,7 @@ All three priorities attempt immediate docking first; only when queuing does pri
 ```rust
 use ternary_harbor::{Harbor, HarborMaster, AgentId, BerthId, DockingRequest, PilotResult, Ternary};
 
-let mut harbor = Harbor::new("main", 4, 100);
+let mut harbor = Harbor::new("main", 4, 100).unwrap();
 let mut hm = HarborMaster::new("main");
 
 // Submit a high-priority docking request; it docks immediately.
@@ -71,7 +71,7 @@ cargo add ternary-harbor
 | `Dock` | Single berth: `new(id, capacity)`, `status()`, `current_load()`, `available_capacity()`, `dock()`, `reserve()`, `undock()`, `start_maintenance()`, `add_load()` |
 | `BerthStatus` | `Empty`, `Occupied(AgentId)`, `Reserved(AgentId)`, `Maintenance` |
 | `BerthId`, `AgentId` | Newtype identifiers |
-| `Harbor` | Collection of berths: `new(name, count, capacity)`, `find_empty()`, `available_berths()`, `total_load()` |
+| `Harbor` | Collection of berths: `new(name, count, capacity) -> Result`, `berth_of()`, `find_empty()`, `available_berths()`, `total_load()` |
 | `Pilot` | `guide_in()` docks into the first empty berth; `guide_out()` undocks a specific berth |
 | `HarborMaster` | `request_docking()`, `process_queue()`, `queue_length()` |
 | `DockingRequest` | `new(agent, priority: Ternary, requested_load)` |
@@ -95,7 +95,7 @@ Harbors manage agent lifecycle at **SuperInstance** room boundaries. Each room h
 | Operation | Time | Notes |
 |---|---|---|
 | Dock assignment (`guide_in` / `request_docking`) | O(d) for d berths | Linear scan for an empty berth with capacity |
-| Enqueue | O(1) | `VecDeque` `push_front` (positive) / `push_back` (others) |
+| Enqueue | O(q) | Duplicate check, then insert |
 | `process_queue` | O(q · d) for q queued requests | Each request rescans berths |
 | `signal_storm` | O(n · p) | n docked agents × p protected (linear membership check) |
 | Load transfer (`Tug::transfer_load`) | O(1) | Direct dock mutation after pre-checks |
